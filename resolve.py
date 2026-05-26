@@ -8,19 +8,27 @@ Note: that URL is a CloudFront signed URL and expires ~6h after the page fetch.
 import json
 import re
 import sys
+import time
 import urllib.request
 
 SHARE_RE = re.compile(r"^https?://cleanshot\.com/share/[\w-]+/?$")
 _BLOB_RE = re.compile(r"window\.cleanshotCloudMedia=JSON\.parse\('(.*?)'\)", re.S)
+
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/125.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 
 def is_share_url(text):
     return bool(SHARE_RE.match(text.strip()))
 
 
-def resolve(share_url, timeout=15):
-    """Return the direct media_url for a share URL. Raises on failure."""
-    req = urllib.request.Request(share_url, headers={"User-Agent": "Mozilla/5.0"})
+def _fetch_media(share_url, timeout=15):
+    """Fetch the share page and return the parsed media dict."""
+    req = urllib.request.Request(share_url, headers=_HEADERS)
     html = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace")
     m = _BLOB_RE.search(html)
     if not m:
@@ -28,11 +36,23 @@ def resolve(share_url, timeout=15):
     # The blob is a JS string literal whose escapes (\uXXXX, \\, \/) are also
     # valid JSON string escapes, so decode it as a JSON string, then parse.
     js_text = json.loads('"' + m.group(1).replace('"', '\\"') + '"')
-    media = json.loads(js_text)
-    url = media.get("media_url")
-    if not url:
+    return json.loads(js_text)
+
+
+def resolve(share_url, timeout=15, retries=5, retry_delay=2):
+    """Return the direct media_url for a share URL. Raises on failure."""
+    for attempt in range(retries):
+        media = _fetch_media(share_url, timeout=timeout)
+        url = media.get("media_url")
+        if url:
+            return url
+        # Media is still uploading/processing — wait and retry.
+        if media.get("is_uploading") or media.get("is_processing"):
+            if attempt < retries - 1:
+                time.sleep(retry_delay)
+                continue
         raise ValueError("media_url missing (expired or non-media share?)")
-    return url
+    raise ValueError("media_url not available after %d retries" % retries)
 
 
 def main(argv):
