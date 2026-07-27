@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 *.log
 .DS_Store
+
+# tracking files live in the dotfiles repo (symlinked)
+/ROADMAP.md
+/CHANGELOG.md
