@@ -64,6 +64,11 @@ python3 resolve.py https://cleanshot.com/share/XXXXXXXX
 - `watcher.py` — polls the clipboard; when it's *exactly* a share URL, resolves
   it and rewrites the clipboard. It never reprocesses its own output (the direct
   URL is on a different host), so there are no loops.
+- `pasteboard.py` — reads the clipboard through NSPasteboard via ctypes, so the
+  poll costs a sub-microsecond message send rather than a `pbpaste` subprocess
+  every tick. The loop checks `changeCount` and only reads the contents when
+  that moves; an idle clipboard costs nothing. No dependencies — PyObjC isn't in
+  the Command Line Tools Python. Falls back to `pbpaste` if it can't load.
 - `install.sh` / `uninstall.sh` — manage the LaunchAgent. The plist is generated
   at install time with the absolute path of your clone, so nothing
   machine-specific is committed.

@@ -5,6 +5,12 @@ Polls the macOS clipboard; whenever its contents are *exactly* a
 cleanshot.com/share/<slug> URL, dispatches a worker thread that resolves it
 to the direct signed media URL and replaces the clipboard with that URL.
 
+The poll checks NSPasteboard's `changeCount` (see pasteboard.py), which costs
+under a microsecond, and only reads the contents when that counter moves. The
+older approach of shelling out to `pbpaste` every tick spawned ~285,000
+processes a day and burned over 1% of a core around the clock for a clipboard
+nobody was touching.
+
 The resolve runs in a worker thread so the poller stays responsive — copying
 a second share URL while the first is still being resolved doesn't get
 dropped. The worker only overwrites the clipboard if the original share URL
@@ -24,6 +30,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pasteboard  # noqa: E402
 from resolve import is_share_url, resolve  # noqa: E402
 
 POLL_SECONDS = 0.3
@@ -45,6 +52,9 @@ _in_flight = set()
 
 
 def pbpaste():
+    """Read the clipboard, preferring the native path over a subprocess."""
+    if pasteboard.available():
+        return pasteboard.read_text()
     try:
         return subprocess.run(
             ["pbpaste"], capture_output=True, text=True, timeout=5
@@ -140,24 +150,45 @@ def _handle(share_url):
             _in_flight.discard(share_url)
 
 
+def _dispatch(text):
+    """Start a resolve for `text` if it's a share URL we aren't already on."""
+    stripped = text.strip()
+    if not is_share_url(stripped):
+        return
+    with _state_lock:
+        already = stripped in _in_flight
+        if not already:
+            _in_flight.add(stripped)
+    if already:
+        return
+    log.info("detected share URL: %s", stripped)
+    threading.Thread(target=_handle, args=(stripped,), daemon=True).start()
+
+
 def main():
-    log.info("watcher started")
-    last = None
+    native = pasteboard.available()
+    log.info("watcher started (clipboard reads: %s)",
+             "native changeCount" if native else "pbpaste fallback")
+    last_count = None
+    last_text = None
     while True:
-        cur = pbpaste()
-        if cur != last:
-            last = cur
-            stripped = cur.strip()
-            if is_share_url(stripped):
-                with _state_lock:
-                    already = stripped in _in_flight
-                    if not already:
-                        _in_flight.add(stripped)
-                if not already:
-                    log.info("detected share URL: %s", stripped)
-                    threading.Thread(
-                        target=_handle, args=(stripped,), daemon=True
-                    ).start()
+        # On the native path the counter only moves when something writes to
+        # the pasteboard, so an idle clipboard never costs a read. Without it
+        # there's nothing to compare but the contents themselves, which means
+        # one pbpaste per tick, as before.
+        if native:
+            count = pasteboard.change_count()
+            changed = count != last_count
+            last_count = count
+        else:
+            changed = True
+
+        if changed:
+            cur = pbpaste()
+            if cur != last_text:
+                last_text = cur
+                _dispatch(cur)
+
         time.sleep(POLL_SECONDS)
 
 
